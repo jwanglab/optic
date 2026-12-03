@@ -1,17 +1,7 @@
-mod bam;
-mod bamio;
-mod bgzf;
-mod warn;
-mod cli;
-mod data;
-mod fed;
-mod inspect;
-mod probe;
-mod sha256;
-
 use anyhow::{Context, Result};
+use optic::cli::Cmd;
+use optic::{bam, cli, data, fed, inspect, probe, warn};
 use optic_core::{model, net, report};
-use cli::Cmd;
 
 /// The probe coordinate map for a BAM: the assembly its header matches (by contig length), keyed by its own names.
 fn bam_coord_map(path: &std::path::Path, model_dir: &std::path::Path, probe_bed: Option<&std::path::Path>) -> Result<std::collections::HashMap<(String, u64), String>> {
