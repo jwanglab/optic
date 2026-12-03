@@ -26,7 +26,7 @@ fn bam_coord_map(path: &std::path::Path, model_dir: &std::path::Path, probe_bed:
 
 fn load_sample(kind: &str, path: &std::path::Path, model_dir: &std::path::Path, threads: usize, lo: f32, hi: f32) -> Result<Vec<(String, f32)>> {
     match kind {
-        "bam" => bam::process_bam(path, &bam_coord_map(path, model_dir, None)?, lo, hi, threads).context("processing BAM"),
+        "bam" => bam::process_bam(path, &bam_coord_map(path, model_dir, None)?, lo, hi, None, threads).context("processing BAM"),
         "pileup" => {
             let (cgs, reference) = data::parse_pileup_any(path, model_dir)?;
             if reference != inspect::T2T.name { eprintln!("[optic] {}: pileup matched the {reference} probe map", path.display()); }
@@ -51,9 +51,11 @@ fn main() -> Result<()> {
     let bed = model.dir.join("probes.T2T.bed");
     let probes = probe::ProbeSubset::load(&bed)?;
     // pileup only: no weights needed
-    if let Cmd::Counts { input, out, shard, threads, threshold_high, threshold_low, no_checks, probe_bed } = &cli.command {
+    if let Cmd::Counts { input, out, shard, threads, threshold_high, threshold_low, no_checks, probe_bed, mods } = &cli.command {
         if !no_checks && shard.index == 0 { preflight(input, &model.dir)?; }
-        let (counts, span) = bam::bam_counts(input, &bam_coord_map(input, &model.dir, probe_bed.as_deref())?, *threshold_low, *threshold_high, *threads, *shard)
+        // e.g. "m", "mh" or "m,h" -> allowed single-letter MM codes
+        let mods: Option<Vec<u8>> = mods.as_ref().map(|s| s.bytes().filter(|b| *b != b',' && !b.is_ascii_whitespace()).collect());
+        let (counts, span) = bam::bam_counts(input, &bam_coord_map(input, &model.dir, probe_bed.as_deref())?, *threshold_low, *threshold_high, mods.as_deref(), *threads, *shard)
             .context("processing BAM")?;
         data::write_counts(out, &counts)?;
         // recovered input problems travel with the counts, so `classify` reports them
