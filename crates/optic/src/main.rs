@@ -23,7 +23,16 @@ fn load_sample(kind: &str, path: &std::path::Path, model_dir: &std::path::Path, 
             Ok(cgs)
         }
         "beta" => data::parse_beta_csv(path),
-        k => anyhow::bail!("unknown input kind {k:?} (bam|pileup|beta)"),
+        // Per-probe counts as written by `optic counts`. Same reduction the
+        // `classify` path performs, so a cohort row of kind `counts` and a
+        // `classify` on the same file see identical features. Lets a site
+        // extract once and then eval or contribute without the BAM.
+        "counts" => {
+            let mut counts = bam::Counts::new();
+            data::add_counts(path, &mut counts)?;
+            bam::finalize_counts(counts)
+        }
+        k => anyhow::bail!("unknown input kind {k:?} (bam|pileup|beta|counts)"),
     }
 }
 

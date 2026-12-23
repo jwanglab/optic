@@ -158,8 +158,8 @@ That is 3M parameters, ~12 MB.
 
 `cohort.tsv` should be in the format: 
 ```
-path    bam|pileup|beta    label
-path    bam|pileup|beta    label
+path    bam|pileup|beta|counts    label
+path    bam|pileup|beta|counts    label
 ```
 
 Where the label is any node of the tree. Training at non-terminal nodes spreads the weight over all its descendents.

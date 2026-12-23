@@ -216,6 +216,67 @@ pub fn check_ranges(inputs: &[std::path::PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::csv_fields;
+
+    /// A cohort row of kind `counts` reduces to exactly the features
+    /// `classify` sees for the same file: `write_counts` -> `add_counts` ->
+    /// `finalize_counts` is the identity on per-probe tallies, and the
+    /// fraction is `n_mod / (n_mod + n_unmod)`.
+    #[test]
+    fn counts_tsv_round_trips_into_features() {
+        let dir = std::env::temp_dir().join(format!("optic_counts_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("counts.tsv");
+
+        let mut written = crate::bam::Counts::new();
+        written.insert("cg00000165".to_string(), (0, 4)); // all unmodified
+        written.insert("cg00000289".to_string(), (3, 0)); // all modified
+        written.insert("cg00000321".to_string(), (1, 3)); // mixed
+        written.insert("cg00000400".to_string(), (0, 0)); // no coverage: dropped
+        super::write_counts(&path, &written).unwrap();
+
+        let mut read_back = crate::bam::Counts::new();
+        super::add_counts(&path, &mut read_back).unwrap();
+        assert_eq!(read_back.get("cg00000165"), Some(&(0, 4)));
+        assert_eq!(read_back.get("cg00000289"), Some(&(3, 0)));
+        assert_eq!(read_back.get("cg00000321"), Some(&(1, 3)));
+        // write_counts omits zero-coverage probes, so it never comes back.
+        assert_eq!(read_back.get("cg00000400"), None);
+
+        let features = crate::bam::finalize_counts(read_back).unwrap();
+        assert_eq!(
+            features,
+            vec![
+                ("cg00000165".to_string(), 0.0),
+                ("cg00000289".to_string(), 1.0),
+                ("cg00000321".to_string(), 0.25),
+            ]
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Several counts files sum, which is what makes shards of one BAM and a
+    /// multi-file cohort row behave the same way.
+    #[test]
+    fn counts_files_accumulate() {
+        let dir = std::env::temp_dir().join(format!("optic_counts_sum_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut a = crate::bam::Counts::new();
+        a.insert("cg1".to_string(), (2, 1));
+        super::write_counts(&dir.join("a.tsv"), &a).unwrap();
+        let mut b = crate::bam::Counts::new();
+        b.insert("cg1".to_string(), (1, 3));
+        super::write_counts(&dir.join("b.tsv"), &b).unwrap();
+
+        let mut total = crate::bam::Counts::new();
+        super::add_counts(&dir.join("a.tsv"), &mut total).unwrap();
+        super::add_counts(&dir.join("b.tsv"), &mut total).unwrap();
+        assert_eq!(total.get("cg1"), Some(&(3, 4)));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn csv_quoting() {
         assert_eq!(csv_fields("a,b,,c"), ["a", "b", "", "c"]);
