@@ -16,7 +16,7 @@ pub enum Cmd {
     Bam { input: PathBuf, threads: usize, no_checks: bool, threshold_high: f32, threshold_low: f32 },
     Pileup { input: PathBuf },
     Beta { input: PathBuf },
-    Counts { input: PathBuf, out: PathBuf, shard: bam::Shard, threads: usize, no_checks: bool, threshold_high: f32, threshold_low: f32, probe_bed: Option<PathBuf> },
+    Counts { input: PathBuf, out: PathBuf, shard: bam::Shard, threads: usize, no_checks: bool, threshold_high: f32, threshold_low: f32, probe_bed: Option<PathBuf>, mods: Option<String> },
     Inspect { input: PathBuf, records: u64 },
     Classify { input: Vec<PathBuf> },
     Apply { patch: PathBuf, out: PathBuf },
@@ -47,7 +47,8 @@ fn subcommands() -> Vec<Sub> {
         Sub { name: "counts", about: "Pile up a BAM (or one shard of it) into per-probe counts: probe_id, n_mod, n_unmod, fraction",
               flags: [input, ("out", Some('o'), true, false, "Output TSV (required)"), ("shard", None, true, false, "Shard i/n [default: 0/1]"), threads,
                       ("no-checks", None, false, false, "Skip the input preflight (shard 0 runs it otherwise)"),
-                      ("probe-bed", None, true, false, "Pile up against this probe BED (chrom, start, end, probe_id) instead of the model's — standalone extraction; `classify` still requires the model's own probes")].into_iter().chain(THRESH).collect() },
+                      ("probe-bed", None, true, false, "Pile up against this probe BED (chrom, start, end, probe_id) instead of the model's — standalone extraction; `classify` still requires the model's own probes"),
+                      ("mods", None, true, false, "Count only these MM modification codes as modified, e.g. 'm' for 5mC-only (single-letter codes, concatenated or comma-separated) [default: every code in the C group, i.e. 5mC+5hmC combined]")].into_iter().chain(THRESH).collect() },
         Sub { name: "inspect", about: "check BAM without running it: reference (T2T-CHM13v2.0, GRCh38), contig naming (NC_0609xx.1 or chr1..), \
 index, and MM/ML base-modification tags in the first reads",
               flags: vec![input, ("records", None, true, false, "Primary mapped reads to sample for the tag checks [default: 2000]")] },
@@ -180,6 +181,7 @@ pub fn parse_from(args: &[String]) -> Result<Cli> {
             shard: one("shard").map_or(Ok(bam::Shard::WHOLE), |s| s.parse().map_err(|e| anyhow!("invalid value '{s}' for --shard: {e}")))?,
             threads, no_checks: flag("no-checks"), threshold_high: hi, threshold_low: lo,
             probe_bed: one("probe-bed").map(PathBuf::from),
+            mods: one("mods"),
         },
         "inspect" => Cmd::Inspect { input: req("input")?.into(), records: num("records", one("records"), 2000u64)? },
         "classify" => Cmd::Classify { input: all("input")? },
@@ -207,7 +209,9 @@ mod tests {
         let c = p("counts -i x.bam --shard 2/4 -o p.tsv -t 3 --threshold-low=0.2").unwrap();
         assert!(matches!(c.command, Cmd::Counts { shard: bam::Shard { index: 2, n: 4 }, threads: 3, threshold_low, probe_bed: None, .. } if threshold_low == 0.2));
         let c = p("counts -i x.bam -o p.tsv --probe-bed custom.bed").unwrap();
-        assert!(matches!(c.command, Cmd::Counts { probe_bed: Some(_), .. }));
+        assert!(matches!(c.command, Cmd::Counts { probe_bed: Some(_), mods: None, .. }));
+        let c = p("counts -i x.bam -o p.tsv --mods m").unwrap();
+        assert!(matches!(&c.command, Cmd::Counts { mods: Some(m), .. } if m == "m"));
         let c = p("classify -i a.tsv b.tsv c.tsv --json").unwrap();
         assert!(c.json && matches!(&c.command, Cmd::Classify { input } if input.len() == 3));
         let c = p("merge --updates a b --lr 0.5 --out o --patch r1").unwrap();

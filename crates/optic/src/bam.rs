@@ -17,6 +17,10 @@ struct ModGroup {
     implicit: bool,
     deltas: Vec<usize>,
     num_mod_codes: usize,
+    /// Single-letter modification codes in header order (e.g. `mh`); ChEBI
+    /// numeric codes come out as their digit characters and cannot be
+    /// selected individually by a `mods` filter.
+    codes: Vec<u8>,
 }
 
 fn parse_mm_tag(mm: &str) -> Vec<ModGroup> {
@@ -36,11 +40,8 @@ fn parse_mm_tag(mm: &str) -> Vec<ModGroup> {
         let canonical_base = header.as_bytes()[0];
         let mod_part = &header[2..];
         let implicit = !mod_part.contains('?');
-        let num_mod_codes = mod_part
-            .chars()
-            .filter(|c| *c != '?' && *c != '.')
-            .count()
-            .max(1);
+        let codes: Vec<u8> = mod_part.bytes().filter(|c| *c != b'?' && *c != b'.').collect();
+        let num_mod_codes = codes.len().max(1);
         let deltas: Vec<usize> = if delta_str.is_empty() {
             Vec::new()
         } else {
@@ -49,7 +50,7 @@ fn parse_mm_tag(mm: &str) -> Vec<ModGroup> {
                 .filter_map(|s| s.trim().parse().ok())
                 .collect()
         };
-        groups.push(ModGroup { canonical_base, implicit, deltas, num_mod_codes });
+        groups.push(ModGroup { canonical_base, implicit, deltas, num_mod_codes, codes });
     }
     groups
 }
@@ -179,6 +180,7 @@ fn process_record(
     sites: &[(u64, u32)],
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
 ) -> (Vec<(u32, bool)>, u64) {
     const NONE: u32 = u32::MAX;
     let n_seq = rec.n_seq;
@@ -247,6 +249,10 @@ fn process_record(
             if eligible_idx < eligible.len() {
                 let seq_pos = to_stored(eligible[eligible_idx]);
                 for mc in 0..group.num_mod_codes {
+                    // a filtered-out code is treated as if the tag never listed it
+                    if let (Some(allowed), Some(code)) = (mods, group.codes.get(mc)) {
+                        if !allowed.contains(code) { continue; }
+                    }
                     let ml_idx = ml_offset + delta_i * group.num_mod_codes + mc;
                     if ml_idx < ml.len() {
                         let prob = ml[ml_idx] as f32 / 256.0;
@@ -316,9 +322,10 @@ pub fn process_bam(
     probe_map: &HashMap<(String, u64), String>,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     threads: usize,
 ) -> Result<Vec<(String, f32)>> {
-    finalize_counts(bam_counts(bam_path, probe_map, threshold_low, threshold_high, threads, Shard::WHOLE)?.0)
+    finalize_counts(bam_counts(bam_path, probe_map, threshold_low, threshold_high, mods, threads, Shard::WHOLE)?.0)
 }
 
 /// Counts of a BAM or one shard of it. An unindexed BAM's shards are compressed byte ranges and come with their
@@ -329,6 +336,7 @@ pub fn bam_counts(
     probe_map: &HashMap<(String, u64), String>,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     threads: usize,
     shard: Shard,
 ) -> Result<(Counts, Option<(u64, u64)>)> {
@@ -339,7 +347,7 @@ pub fn bam_counts(
         .ok();
 
     MALFORMED_AUX.store(0, Ordering::Relaxed);
-    let out = bam_counts_inner(bam_path, probe_map, threshold_low, threshold_high, threads, shard);
+    let out = bam_counts_inner(bam_path, probe_map, threshold_low, threshold_high, mods, threads, shard);
     let bad = MALFORMED_AUX.swap(0, Ordering::Relaxed);
     if bad > 0 {
         crate::warn::warn("BAM_AUX", format!("{}: {bad} mapped reads have malformed optional fields (tags); their methylation calls could not be read and were skipped", bam_path.display()));
@@ -375,26 +383,27 @@ fn bam_counts_inner(
     probe_map: &HashMap<(String, u64), String>,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     threads: usize,
     shard: Shard,
 ) -> Result<(Counts, Option<(u64, u64)>)> {
     let (_, header) = bamio::open(bam_path)?;
     if let Some(index) = usable_index(bam_path, &header) {
         eprintln!("[optic] BAM index detected — using parallel region-querying ({} workers)", threads);
-        Ok((process_bam_indexed(bam_path, &header, index, probe_map, threshold_low, threshold_high, threads, shard)?, None))
+        Ok((process_bam_indexed(bam_path, &header, index, probe_map, threshold_low, threshold_high, mods, threads, shard)?, None))
     } else if shard.n > 1 {
         eprintln!("[optic] no BAM index: shard {}/{} is a compressed byte range", shard.index, shard.n);
         let pidx = ProbeIndex::new(probe_map);
         let mut tally = Tally::new(pidx.names.len());
-        let span = range_shard(bam_path, &pidx, threshold_low, threshold_high, shard, &mut tally, true)?;
+        let span = range_shard(bam_path, &pidx, threshold_low, threshold_high, mods, shard, &mut tally, true)?;
         Ok((tally.into_counts(&pidx.names), Some(span)))
     } else {
         #[cfg(not(target_family = "wasm"))]
-        return Ok((process_bam_ranges(bam_path, probe_map, threshold_low, threshold_high, threads)?, None));
+        return Ok((process_bam_ranges(bam_path, probe_map, threshold_low, threshold_high, mods, threads)?, None));
         #[cfg(target_family = "wasm")]
         {
             eprintln!("[optic] no BAM index found; one linear pass (shard it with --shard i/n, or index it)");
-            Ok((process_bam_linear(bam_path, probe_map, threshold_low, threshold_high, threads)?, None))
+            Ok((process_bam_linear(bam_path, probe_map, threshold_low, threshold_high, mods, threads)?, None))
         }
     }
 }
@@ -412,6 +421,7 @@ fn process_bam_ranges(
     probe_map: &HashMap<(String, u64), String>,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     threads: usize,
 ) -> Result<Counts> {
     let pidx = ProbeIndex::new(probe_map);
@@ -421,7 +431,7 @@ fn process_bam_ranges(
     let new = || (Tally::new(pidx.names.len()), Vec::new());
     let (tally, mut spans) = (0..n).into_par_iter()
         .try_fold(new, |(mut t, mut s), i| -> Result<_> {
-            let span = range_shard(bam_path, &pidx, threshold_low, threshold_high, Shard { index: i, n }, &mut t, false)?;
+            let span = range_shard(bam_path, &pidx, threshold_low, threshold_high, mods, Shard { index: i, n }, &mut t, false)?;
             s.push((i, span));
             Ok((t, s))
         })
@@ -429,7 +439,7 @@ fn process_bam_ranges(
     spans.sort_unstable();
     if !spans_chain(&spans.iter().map(|s| s.1).collect::<Vec<_>>()) {
         eprintln!("[optic] warning: byte-range shard boundaries do not chain; rerunning as one linear scan");
-        return process_bam_linear(bam_path, probe_map, threshold_low, threshold_high, threads);
+        return process_bam_linear(bam_path, probe_map, threshold_low, threshold_high, mods, threads);
     }
     eprintln!("[optic] BAM done: {} unique CpGs ({:.1}s)", tally.covered(), t0.elapsed().as_secs_f64());
     Ok(tally.into_counts(&pidx.names))
@@ -442,6 +452,7 @@ fn process_bam_linear(
     probe_map: &HashMap<(String, u64), String>,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     _threads: usize,
 ) -> Result<Counts> {
     let (mut reader, header) = bamio::Records::open(bam_path)?;
@@ -467,7 +478,7 @@ fn process_bam_linear(
         let batch_iter = batch[..k].iter();
         let batch_results: Vec<(Vec<(u32, bool)>, u64)> = batch_iter
             .filter_map(|b| view(Record(b), ref_names.len()))
-            .map(|rec| process_record(&rec, ref_sites[rec.chrom_idx], threshold_low, threshold_high))
+            .map(|rec| process_record(&rec, ref_sites[rec.chrom_idx], threshold_low, threshold_high, mods))
             .collect();
         n_with_mods += batch_results.len() as u64;
         for (calls, filt) in batch_results {
@@ -498,6 +509,7 @@ fn process_bam_indexed(
     probe_map: &HashMap<(String, u64), String>,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     n_workers: usize,
     shard: Shard,
 ) -> Result<Counts> {
@@ -562,10 +574,12 @@ fn process_bam_indexed(
 
     // Spawn workers
     let bam_path_owned = bam_path.to_path_buf();
+    let mods_owned: Option<Vec<u8>> = mods.map(|m| m.to_vec());
     let mut handles = Vec::with_capacity(n_workers);
     for _ in 0..n_workers.min(queue.len()) {
         let (queue, next) = (queue.clone(), next.clone());
         let bam_path = bam_path_owned.clone();
+        let mods = mods_owned.clone();
         let ref_names = ref_names.clone();
         let pidx = pidx.clone();
         let n_records = n_records.clone();
@@ -603,7 +617,7 @@ fn process_bam_indexed(
                 let n = bamio::query_records(&mut reader, &chunks, rid, *start, *end + 1, |record| {
                     let Some(parsed) = view(record, ref_names.len()) else { return };
                     n_with_mods.fetch_add(1, Ordering::Relaxed);
-                    let (calls, filt) = process_record(&parsed, window, threshold_low, threshold_high);
+                    let (calls, filt) = process_record(&parsed, window, threshold_low, threshold_high, mods.as_deref());
                     n_filtered.fetch_add(filt, Ordering::Relaxed);
                     local.add(&calls);
                 }).with_context(|| format!("reading {chrom}:{}-{end} of {}", start + 1, bam_path.display()))?;
@@ -631,7 +645,7 @@ fn process_bam_indexed(
             for (chrom, start, end) in unqueryable.iter().filter(|u| u.0 == ref_names[rec.chrom_idx]) {
                 let all = pidx.sites(chrom);
                 let window = &all[all.partition_point(|x| x.0 < *start)..all.partition_point(|x| x.0 < *end)];
-                tally.add(&process_record(&rec, window, threshold_low, threshold_high).0);
+                tally.add(&process_record(&rec, window, threshold_low, threshold_high, mods).0);
             }
         }
     }
@@ -721,6 +735,7 @@ fn range_shard(
     pidx: &ProbeIndex,
     threshold_low: f32,
     threshold_high: f32,
+    mods: Option<&[u8]>,
     shard: Shard,
     tally: &mut Tally,
     log: bool,
@@ -749,7 +764,7 @@ fn range_shard(
                 if !reader.next(&mut record)? { break; }
             n_records += 1;
                 if let Some(rec) = view(Record(&record), ref_names.len()) {
-                    tally.add(&process_record(&rec, ref_sites[rec.chrom_idx], threshold_low, threshold_high).0);
+                    tally.add(&process_record(&rec, ref_sites[rec.chrom_idx], threshold_low, threshold_high, mods).0);
                 }
             }
         }
